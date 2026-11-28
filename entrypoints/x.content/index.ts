@@ -4,7 +4,7 @@ import nextCss from './next.css?inline';
 import chatCss from './chat.css?inline';
 import callsCss from './calls.css?inline';
 import { DEFAULTS, KEY, sanitize, type Settings } from '../../lib/settings';
-import { mountUi, type Person, type Ui } from './ui';
+import { mountUi, type HomeFeed, type Person, type PinnedList, type Ui } from './ui';
 import { capture, issueUrl } from './capture';
 import { measure, timed } from './perf';
 import { checkStyles } from './check';
@@ -20,6 +20,7 @@ import { checkStyles } from './check';
 // are gated on it.
 
 type App = 'next' | 'classic';
+const PINNED_KEY = 'rx:pinnedLists';
 
 export default defineContentScript({
   matches: ['https://x.com/*', 'https://twitter.com/*', 'https://pro.x.com/*'],
@@ -45,6 +46,13 @@ export default defineContentScript({
     let lastPop = 0;
     let xTheme: string | null = null; // what X itself asked for, while we force one
     let forcing = false;
+    let pinnedLists: PinnedList[] = readPinnedMirror();
+    let livePinnedSeen = false;
+    let activeHomeFeed: HomeFeed | null = null;
+    let pendingFeed: HomeFeed | null = null;
+    let pendingFeedAt = 0;
+    let lastFeedClick = 0;
+    let emptyPinnedSince = 0;
 
     // ── Style and fonts ──────────────────────────────────────────────────────
     // Two sheets. The base (faces, tokens) is always on, so ⌘K can draw with
@@ -194,7 +202,14 @@ export default defineContentScript({
     }
     apply();
 
-    void browser.storage.local.get(KEY).then((got) => {
+    void browser.storage.local.get([KEY, PINNED_KEY]).then((got) => {
+      if (!livePinnedSeen && got[PINNED_KEY] !== undefined) {
+        const next = sanitizePinned(got[PINNED_KEY]);
+        if (JSON.stringify(next) !== JSON.stringify(pinnedLists)) {
+          pinnedLists = next;
+          writePinnedMirror(pinnedLists);
+        }
+      }
       // Test builds: a test that set the page's copy of the settings (and
       // says so with rx:test) is testing those settings, whatever is stored.
       if (__E2E__ && localStorage.getItem('rx:test')) return;
@@ -213,7 +228,16 @@ export default defineContentScript({
       apply();
     });
     browser.storage.onChanged.addListener((changes, area) => {
-      if (area !== 'local' || !changes[KEY]) return;
+      if (area !== 'local') return;
+      if (changes[PINNED_KEY]) {
+        const next = sanitizePinned(changes[PINNED_KEY].newValue);
+        if (JSON.stringify(next) !== JSON.stringify(pinnedLists)) {
+          pinnedLists = next;
+          writePinnedMirror(pinnedLists);
+          ui?.update(s);
+        }
+      }
+      if (!changes[KEY]) return;
       s = sanitize(changes[KEY].newValue);
       writeMirror(s);
       apply();
@@ -428,11 +452,13 @@ export default defineContentScript({
         settings: () => s,
         save,
         go,
+        goFeed,
         write,
         search,
         people: findPeople,
         reveal,
         counts: () => counts,
+        feeds: () => ({ pinned: pinnedLists, active: activeHomeFeed }),
         capture: (mode) => capture({ app, route, settings: s }, mode),
         captureNext,
         // A bug report in one step: the redacted outline goes to the clipboard and GitHub's issue form opens in
@@ -585,7 +611,12 @@ export default defineContentScript({
       }
       underHref = '';
       href = location.href;
-      if (next === 'home' && route !== 'home' && Date.now() - lastPop > 800) homeOpened = false;
+      if (next !== 'home') {
+        pendingFeed = null;
+        activeHomeFeed = null;
+        emptyPinnedSince = 0;
+      }
+      if (next === 'home' && route !== 'home' && !pendingFeed && Date.now() - lastPop > 800) homeOpened = false;
       route = next;
       html.dataset.rxRoute = route;
       syncSheets();
@@ -1001,6 +1032,7 @@ export default defineContentScript({
       // a cell's height or hides its neighbors can make it fetch forever. Until
       // it is checked against a capture of the real page, classic home is CSS only.
       if (route === 'home' && app !== 'classic') home();
+      if (route === 'home') syncHomeTabs();
       if (route === 'home' && s.home !== 'free') holdHomeTab(s.home);
       if (route === 'profile') profileMeta();
       highlightsTab();
@@ -2064,12 +2096,153 @@ export default defineContentScript({
       { threshold: 0.6 },
     );
 
-    function followingTab(): HTMLElement | null {
-      return (
-        document.querySelector<HTMLElement>('[data-pinned-timeline="following"]') ??
-        [...document.querySelectorAll<HTMLElement>('main [role="tab"]')].find((t) => t.textContent?.trim() === 'Following') ??
-        null
+    type HomeTabEntry = { feed: HomeFeed; el: HTMLElement; label: string; id: string; selected: boolean };
+
+    function tabLabel(tab: Element): string {
+      return (tab.textContent ?? '').replace(/\s+/g, ' ').trim();
+    }
+    function isForYouTab(tab: HTMLElement): boolean {
+      return tab.dataset.pinnedTimeline === 'for-you' || /^for you$/i.test(tabLabel(tab));
+    }
+    function isFollowingTab(tab: HTMLElement): boolean {
+      return tab.dataset.pinnedTimeline === 'following' || /^following$/i.test(tabLabel(tab));
+    }
+    function homeTablist(): HTMLElement | null {
+      if (route !== 'home') return null;
+      const nextList = document.querySelector<HTMLElement>('main [role="tablist"]:has([data-pinned-timeline])');
+      if (nextList) return nextList;
+      const candidates = document.querySelectorAll<HTMLElement>(
+        '[aria-label="Home timeline"] [role="tablist"], [data-testid="primaryColumn"] [role="tablist"], main [role="tablist"]',
       );
+      for (const list of candidates) {
+        if (list.closest('article, [data-testid="toolBar"], [role="dialog"], [data-rx-hide="composer"]')) continue;
+        const tabs = [...list.querySelectorAll<HTMLElement>('[role="tab"]')];
+        if (tabs.some((t) => isFollowingTab(t) || isForYouTab(t))) return list;
+      }
+      return null;
+    }
+    function homeTabs(): HomeTabEntry[] {
+      const list = homeTablist();
+      if (!list) return [];
+      const out: HomeTabEntry[] = [];
+      const seenIds = new Set<string>();
+      for (const el of list.querySelectorAll<HTMLElement>('[role="tab"]')) {
+        const label = tabLabel(el);
+        const selected = el.getAttribute('aria-selected') === 'true';
+        if (isFollowingTab(el)) {
+          out.push({ feed: 'following', el, label, id: 'following', selected });
+        } else if (isForYouTab(el)) {
+          out.push({ feed: 'for-you', el, label, id: 'for-you', selected });
+        } else if (label) {
+          const baseId = el.dataset.pinnedTimeline || label;
+          let id = baseId;
+          let n = 2;
+          while (seenIds.has(id)) id = `${baseId}#${n++}`;
+          seenIds.add(id);
+          out.push({ feed: `list:${id}`, el, label, id, selected });
+        }
+      }
+      return out;
+    }
+
+    function syncHomeTabs() {
+      if (route !== 'home') {
+        if (activeHomeFeed !== null && !pendingFeed) {
+          activeHomeFeed = null;
+          ui?.update(s);
+        }
+        return;
+      }
+      const tabs = homeTabs();
+      if (!tabs.length) return;
+      livePinnedSeen = true;
+
+      const nextPinned: PinnedList[] = tabs
+        .filter((t) => t.feed.startsWith('list:'))
+        .map((t) => ({ id: t.id, label: t.label }));
+      let changed = false;
+      if (nextPinned.length > 0) {
+        emptyPinnedSince = 0;
+        if (JSON.stringify(nextPinned) !== JSON.stringify(pinnedLists)) {
+          pinnedLists = nextPinned;
+          writePinnedMirror(pinnedLists);
+          void browser.storage.local.set({ [PINNED_KEY]: pinnedLists });
+          changed = true;
+        }
+      } else if (pinnedLists.length > 0) {
+        if (!emptyPinnedSince) emptyPinnedSince = performance.now();
+        else if (performance.now() - emptyPinnedSince > 2500) {
+          emptyPinnedSince = 0;
+          pinnedLists = [];
+          writePinnedMirror(pinnedLists);
+          void browser.storage.local.set({ [PINNED_KEY]: pinnedLists });
+          changed = true;
+        }
+      }
+
+      if (pendingFeed) {
+        if (Date.now() - pendingFeedAt > 8000) {
+          pendingFeed = null;
+        } else {
+          const target = tabs.find((t) => t.feed === pendingFeed);
+          if (target) {
+            if (target.selected) {
+              pendingFeed = null;
+              homeOpened = true;
+            } else if (Date.now() - lastFeedClick >= 400) {
+              lastFeedClick = Date.now();
+              homeOpened = true;
+              target.el.click();
+              requestAnimationFrame(() => syncHomeTabs());
+            }
+          }
+        }
+      }
+
+      const sel = tabs.find((t) => t.selected)?.feed ?? null;
+      const shownActive = pendingFeed ?? sel;
+      if (shownActive !== activeHomeFeed) {
+        activeHomeFeed = shownActive;
+        changed = true;
+      }
+      if (changed) ui?.update(s);
+    }
+
+    function goFeed(feed: HomeFeed) {
+      homeOpened = true;
+      if (route === 'home') {
+        const target = homeTabs().find((t) => t.feed === feed);
+        if (target) {
+          if (target.selected) {
+            pendingFeed = null;
+            if (window.scrollY > 0) window.scrollTo({ top: 0, behavior: 'smooth' });
+            else target.el.click();
+          } else {
+            pendingFeed = feed;
+            pendingFeedAt = Date.now();
+            lastFeedClick = Date.now();
+            target.el.click();
+            activeHomeFeed = feed;
+            ui?.update(s);
+            requestAnimationFrame(() => syncHomeTabs());
+            window.setTimeout(syncHomeTabs, 160);
+          }
+          return;
+        }
+      }
+      pendingFeed = feed;
+      pendingFeedAt = Date.now();
+      lastFeedClick = 0;
+      activeHomeFeed = feed;
+      if (route !== 'home') go('/home');
+      else {
+        ui?.update(s);
+        syncHomeTabs();
+      }
+    }
+
+    function followingTab(): HTMLElement | null {
+      return homeTabs().find((t) => t.feed === 'following')?.el ?? null;
     }
     function followingActive() {
       return followingTab()?.getAttribute('aria-selected') === 'true';
@@ -2096,23 +2269,31 @@ export default defineContentScript({
     // "for you" stays on for you (it used to be switched straight back), and
     // coming back to home with the back button keeps the tab that was open.
     let lastHold = 0;
-    window.addEventListener('popstate', () => (lastPop = Date.now()));
+    window.addEventListener('popstate', () => {
+      lastPop = Date.now();
+      requestAnimationFrame(() => syncHomeTabs());
+    });
     document.addEventListener('click', (e) => {
-      if (e.isTrusted && route === 'home' && (e.target as Element | null)?.closest?.('main [role="tab"]')) homeOpened = true;
+      if (e.isTrusted && route === 'home' && (e.target as Element | null)?.closest?.('main [role="tab"]')) {
+        homeOpened = true;
+        pendingFeed = null;
+        requestAnimationFrame(() => syncHomeTabs());
+        window.setTimeout(syncHomeTabs, 160);
+      }
     }, true);
     function holdHomeTab(which: 'for you' | 'following') {
-      if (homeOpened) return;
+      if (homeOpened || pendingFeed) return;
       const tab =
         which === 'following'
           ? followingTab()
-          : (document.querySelector<HTMLElement>('[data-pinned-timeline="for-you"]') ??
-            [...document.querySelectorAll<HTMLElement>('main [role="tab"]')].find((t) => t.textContent?.trim() === 'For you') ??
-            null);
+          : (homeTabs().find((t) => t.feed === 'for-you')?.el ?? null);
       if (!tab) return;
       if (tab.getAttribute('aria-selected') === 'true') return void (homeOpened = true);
       if (Date.now() - lastHold < 1500) return;
       lastHold = Date.now();
       tab.click();
+      requestAnimationFrame(() => syncHomeTabs());
+      window.setTimeout(syncHomeTabs, 160);
     }
 
     function home() {
@@ -3678,6 +3859,36 @@ function groupRules(text: string, app: App | null): [string, Part[]][] {
     }
   }
   return runs;
+}
+
+function sanitizePinned(raw: unknown): PinnedList[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PinnedList[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    const id = typeof r.id === 'string' ? r.id.trim() : '';
+    const label = typeof r.label === 'string' ? r.label.trim() : '';
+    if (!id || !label || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label });
+  }
+  return out;
+}
+
+function readPinnedMirror(): PinnedList[] {
+  try {
+    return sanitizePinned(JSON.parse(localStorage.getItem(PINNED_KEY) ?? 'null'));
+  } catch {
+    return [];
+  }
+}
+
+function writePinnedMirror(lists: PinnedList[]) {
+  try {
+    localStorage.setItem(PINNED_KEY, JSON.stringify(lists));
+  } catch {}
 }
 
 function readMirror(): Settings {

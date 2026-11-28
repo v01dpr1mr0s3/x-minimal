@@ -15,16 +15,20 @@ const VERSION = (() => {
 // which inherit through the shadow boundary.
 
 type Counts = { notifications: string; chat: string; me: string };
+export type PinnedList = { id: string; label: string };
+export type HomeFeed = 'following' | 'for-you' | `list:${string}`;
 export type Person = { handle: string; name: string; avatar: string; verified: boolean; note: string };
 type Deps = {
   settings: () => Settings;
   save: (s: Partial<Settings>) => void;
   go: (path: string) => void;
+  goFeed: (feed: HomeFeed) => void;
   write: () => void;
   search: (q: string) => void;
   people: (q: string) => Promise<Person[]>;
   reveal: () => void;
   counts: () => Counts;
+  feeds: () => { pinned: PinnedList[]; active: HomeFeed | null };
   capture: (mode: 'copy' | 'send' | 'report') => Promise<string>;
   check: () => Promise<string>;
   captureNext: (mode: 'copy' | 'send' | 'report') => Promise<string>;
@@ -177,12 +181,20 @@ export function mountUi(d: Deps): Ui {
 
   let path = location.pathname;
 
-  function nav(): { label: string; path: string; count?: string; also?: RegExp }[] {
-    const c = d.counts();
-    const me = /^[A-Za-z0-9_]{1,15}$/.test(c.me) ? c.me : '';   // a handle as X allows them, or nothing
+  type FeedItem = { label: string; feed: HomeFeed; isList?: boolean; hint: string };
+  function feedItems(): FeedItem[] {
+    const { pinned } = d.feeds();
     return [
-      { label: 'home', path: '/home' },
-      { label: 'explore', path: '/explore' },
+      { label: 'home', feed: 'following', hint: 'following' },
+      ...pinned.map((p) => ({ label: p.label, feed: `list:${p.id}` as HomeFeed, isList: true, hint: 'pinned list' })),
+      { label: 'for you', feed: 'for-you', hint: '/home' },
+    ];
+  }
+
+  function places(): { label: string; path: string; count?: string; also?: RegExp }[] {
+    const c = d.counts();
+    const me = /^[A-Za-z0-9_]{1,15}$/.test(c.me) ? c.me : ''; // a handle as X allows them, or nothing
+    return [
       { label: 'notifications', path: '/notifications', count: c.notifications },
       { label: 'chat', path: '/i/chat', count: c.chat },
       // X folded bookmarks and likes into one "history" page; its tabs
@@ -192,36 +204,53 @@ export function mountUi(d: Deps): Ui {
         path: '/i/bookmarks',
         also: new RegExp(`^/i/(bookmarks|history|saved)(/|$)|/bookmarks(/|$)${me ? `|^/${me}/likes/?$` : ''}`, 'i'),
       },
-      ...(me
-        ? [
-            ...(d.settings().railLists ? [{ label: 'lists', path: `/${me}/lists` }] : []),
-            { label: 'profile', path: `/${me}` },
-          ]
-        : []),
+      ...(me && d.settings().railLists ? [{ label: 'lists', path: `/${me}/lists`, also: /^\/i\/lists(\/|$)/i }] : []),
+      { label: 'explore', path: '/explore' },
+      ...(me ? [{ label: 'profile', path: `/${me}` }] : []),
     ];
   }
 
   function drawRail() {
-    const all = nav();
+    const onHome = path === '/home' || path === '/';
+    const f = d.feeds();
+    const activeFeed: HomeFeed | null = onHome
+      ? (f.active ?? (d.settings().home === 'for you' ? 'for-you' : 'following'))
+      : null;
+    const allPlaces = places();
     // Only the closest item is current: /you/lists is lists, not also profile.
-    const current = all
-      .filter((n) => path === n.path || (n.path !== '/home' && path.startsWith(n.path + '/')) || !!n.also?.test(path))
-      // A pattern match outranks a plain prefix (/you/likes is history, not profile).
-      .map((n) => ({ path: n.path, rank: n.also?.test(path) ? 1e3 : n.path.length }))
-      .sort((a, b) => b.rank - a.rank)[0]?.path;
-    items.innerHTML = all
+    const currentPlace = onHome
+      ? undefined
+      : allPlaces
+          .filter((n) => path === n.path || path.startsWith(n.path + '/') || !!n.also?.test(path))
+          // A pattern match outranks a plain prefix (/you/likes is history, not profile).
+          .map((n) => ({ path: n.path, rank: n.also?.test(path) ? 1e3 : n.path.length }))
+          .sort((a, b) => b.rank - a.rank)[0]?.path;
+
+    const topHtml = feedItems()
       .map((n) => {
-        const on = n.path === current;
-        return `<a href="${esc(n.path)}" data-go="${esc(n.path)}" class="${on ? 'on' : ''}">${n.label}${n.count ? `<span class="n">${esc(n.count)}</span>` : ''}</a>`;   // counts are read off X's page
+        const on = n.feed === activeFeed;
+        const cls = [n.isList ? 'pl' : '', on ? 'on' : ''].filter(Boolean).join(' ');
+        const inner = n.isList ? `<span class="lbl">${esc(n.label)}</span>` : n.label;
+        return `<a href="/home" data-feed="${esc(n.feed)}" class="${cls}">${inner}</a>`;
       })
       .join('');
+
+    const midHtml = allPlaces
+      .map((n) => {
+        const on = n.path === currentPlace;
+        return `<a href="${esc(n.path)}" data-go="${esc(n.path)}" class="${on ? 'on' : ''}">${n.label}${n.count ? `<span class="n">${esc(n.count)}</span>` : ''}</a>`; // counts are read off X's page
+      })
+      .join('');
+
+    items.innerHTML = `${topHtml}<div class="gap"></div>${midHtml}`;
   }
 
   rail.addEventListener('click', (e) => {
     const a = (e.target as Element).closest('a');
     if (!a || e.metaKey || e.ctrlKey || e.shiftKey) return;
     e.preventDefault();
-    if (a.dataset.go) d.go(a.dataset.go);
+    if (a.dataset.feed) d.goFeed(a.dataset.feed as HomeFeed);
+    else if (a.dataset.go) d.go(a.dataset.go);
     else if (a.dataset.act === 'write') d.write();
     else if (a.dataset.act === 'search') open('');
     else if (a.dataset.act === 'tune') open('', 'tune');
@@ -261,12 +290,20 @@ export function mountUi(d: Deps): Ui {
 
   function commands(q: string): Cmd[] {
     const s = d.settings();
-    const go: Cmd[] = nav().map((n) => ({
-      group: 'go',
-      label: n.label,
-      hint: n.count ? n.count : n.path,
-      run: () => d.go(n.path),
-    }));
+    const go: Cmd[] = [
+      ...feedItems().map((n) => ({
+        group: 'go' as const,
+        label: n.isList && s.case !== 'x' ? n.label.toLowerCase() : n.label,
+        hint: n.hint,
+        run: () => d.goFeed(n.feed),
+      })),
+      ...places().map((n) => ({
+        group: 'go' as const,
+        label: n.label,
+        hint: n.count ? n.count : n.path,
+        run: () => d.go(n.path),
+      })),
+    ];
     const act: Cmd[] = [
       { group: 'do', label: 'write a post', hint: 'n', run: d.write },
     ];
@@ -291,7 +328,7 @@ export function mountUi(d: Deps): Ui {
     // Opened from "tune" in the rail: the settings alone, until you type.
     if (!query && tuneOnly) return [...tune, ...debug];
     if (!query) return s.enabled ? all : [...tune.filter((t) => t.key === 'enabled'), ...go, ...act, ...tune.filter((t) => t.key !== 'enabled'), ...debug];
-    const hits = all.filter((c) => c.label.includes(query) || c.group.startsWith(query) || !!c.section?.startsWith(query) || !!c.note?.includes(query) || !!c.options?.some((o) => (c.show?.[o] ?? o) === query));
+    const hits = all.filter((c) => c.label.toLowerCase().includes(query) || c.group.startsWith(query) || !!c.section?.startsWith(query) || !!c.note?.includes(query) || !!c.options?.some((o) => (c.show?.[o] ?? o) === query));
     if (tuneOnly) return hits.filter((c) => c.group === 'tune' || c.group === 'debug');
     // People sit after the places and actions that match and before the
     // settings; "@…" asks for people alone.
@@ -300,7 +337,7 @@ export function mountUi(d: Deps): Ui {
     if (query.startsWith('@')) return [...folk, ...find];
     // A command whose name begins with what you typed comes first, ahead of people: "report a problem" must
     // never land on someone called "Reporte…", nor "theme" on someone called "Theme…".
-    const named = hits.filter((c) => c.label.startsWith(query));
+    const named = hits.filter((c) => c.label.toLowerCase().startsWith(query));
     const rest = hits.filter((c) => !named.includes(c));
     return [...named, ...rest.filter((c) => c.group === 'go' || c.group === 'do'), ...folk, ...rest.filter((c) => c.group !== 'go' && c.group !== 'do'), ...find];
   }
@@ -586,6 +623,8 @@ kbd { font: inherit; color: var(--rx-ink-3); }
 }
 @media (max-width: 999px) { .rail { display: none; } }
 .rail a { display: flex; justify-content: space-between; align-items: baseline; transition: color var(--rx-fast) var(--rx-ease); }
+.rail a.pl { text-transform: var(--rx-case, lowercase); }
+.rail a .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .rail a:hover, .rail a.on { color: var(--rx-ink); }
 .rail a.on::before { content: ''; position: absolute; left: -14px; margin-top: 12px; width: 4px; height: 4px; border-radius: 50%; background: var(--rx-ink); }
 .rail .n { color: var(--rx-ink); font-variant-numeric: tabular-nums; }

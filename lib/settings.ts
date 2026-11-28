@@ -57,7 +57,7 @@ export type Settings = {
 };
 
 export const DEFAULTS: Settings = {
-  v: 10,
+  v: 11,
   enabled: true,
   ground: 'ink',
   face: 'sans',
@@ -73,9 +73,9 @@ export const DEFAULTS: Settings = {
   links: 'card',
   boosted: 'hide',
   chat: 'stacked',
-  railLists: false,
+  railLists: true,
   highlights: false,
-  home: 'for you',
+  home: 'following',
   homeTabs: 'hide',
   keep: false,
   views: 'post',
@@ -121,6 +121,11 @@ export function sanitize(raw: unknown): Settings {
   if (!['color', 'mono', 'off'].includes(s.avatars)) s.avatars = 'color';
   // v10: post text is 14px by default (was 15).
   if (stored && s.v < 10 && s.readSize === '15') s.readSize = '14';
+  // v11: home opens on Following, lists shown in the rail.
+  if (stored && s.v < 11) {
+    s.home = 'following';
+    s.railLists = true;
+  }
   // Every choice is one the palette offers, whatever the source: a copy of the settings also lives in x.com's own
   // page storage (for the first frame), where any script on the page could write.
   for (const [k, list] of Object.entries(CHOICES) as [keyof typeof CHOICES, readonly string[]][]) {
@@ -128,7 +133,7 @@ export function sanitize(raw: unknown): Settings {
   }
   // v10: the serif reading face is gone (sans · mono · x).
   if (!['sans', 'mono', 'x'].includes(s.face)) s.face = 'sans';
-  s.v = 10;
+  s.v = 11;
   return s;
 }
 

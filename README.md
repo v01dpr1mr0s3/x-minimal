@@ -19,22 +19,22 @@ X–Minimal is a personal project, built around how I use X. If it doesn't fit t
 
 ## Install
 
-X–Minimal isn't on the Chrome Web Store. Build it from source with [Bun](https://bun.sh) (1.4 or newer):
+X–Minimal isn't on the Chrome Web Store. Build it from source with [Bun](https://bun.sh) (1.4 or newer) or Node/npm:
 
 ```sh
 bun install
-bun run build            # writes .output/chrome-mv3
+bun run build            # writes .output/chrome-mv3 (or: npm install && npm run build)
 ```
 
 Open `chrome://extensions`, turn on Developer mode, click **Load unpacked**, and pick `.output/chrome-mv3`.
 
 ## What it does
 
-- Layout: one 640px column and a text rail (`home`, `explore`, `notifications`, `chat`, `bookmarks`, `profile`).
+- Layout: one 640px column and a text rail (`home`, pinned lists, `for you`, then `notifications`, `chat`, `bookmarks`, `lists`, `explore`, `profile`).
 - Type: your system's own sans throughout (San Francisco on a Mac, Segoe UI on Windows). X–Minimal bundles and downloads no fonts. Interface labels are lowercase; names and what people wrote keep their case.
 - Posts: 32px avatars on one gutter and text on another. The action row is a gray line of words and counts (`reply 4 · repost 2 · like 118`), with your own likes and reposts in the accent. Quoted posts are blockquotes with a rule on the left.
 - Post pages: the opened post is set larger, its date line carries the view count, and replies by the author are tagged. "@grok is this true" and emoji-only replies are folded behind one line you can open.
-- Home: opens on For you (or Following) with the tab bar hidden. In Following, a line marks where you stopped reading.
+- Home: opens on Following with the tab bar hidden; your pinned lists and `for you` sit in the left rail and switch Home's tabs in place (also reachable via `⌘K`). In Following, a line marks where you stopped reading.
 - Profiles: name, bio and one lowercase line of facts. Banners are off by default.
 - Everywhere else: chat, settings, lists, search, notifications and bookmarks get the same gutter, type and hairlines, X Chat included.
 
@@ -88,10 +88,10 @@ All of these are under `tune` in the rail, or type a few letters of a setting's 
 
 | Setting | Options | What it does |
 |---|---|---|
-| home feed | for you · following · x decides | The feed home opens on. You can still switch tabs. |
+| home feed | following · for you · x decides | The feed home opens on. You can still switch tabs. |
 | feed tabs | hide · show | The for you · following bar at the top of home. |
 | left-off line | on · off | In Following, a line where you stopped reading last time. |
-| lists link | off · on | Lists in the left rail, under bookmarks. |
+| lists link | on · off | Lists in the left rail, under bookmarks. |
 
 ### Profiles
 
