@@ -2761,24 +2761,6 @@ export default defineContentScript({
       true,
     );
 
-    // "read more": the full text unveils top-down from where the cut was,
-    // instead of snapping in. Only a mask animates; the height is X's.
-    document.addEventListener(
-      'click',
-      (e) => {
-        if (!s.enabled) return;
-        const more = (e.target as Element).closest?.('[data-rx-more], [data-testid="tweet-text-show-more-link"]');
-        const art = more?.closest('article');
-        const text = art?.querySelector<HTMLElement>('[data-testid="tweetText"], [dir="auto"].whitespace-pre-wrap');
-        if (!art || !text) return;
-        art.style.setProperty('--rx-h0', `${Math.round(text.getBoundingClientRect().height)}px`);
-        art.removeAttribute('data-rx-unveil');
-        requestAnimationFrame(() => art.setAttribute('data-rx-unveil', ''));
-        window.setTimeout(() => art.removeAttribute('data-rx-unveil'), 900);
-      },
-      true,
-    );
-
     // The selected "posts" tab opens a menu (posts · highlights) when clicked
     // again: on profiles that click does nothing now.
     document.addEventListener(
